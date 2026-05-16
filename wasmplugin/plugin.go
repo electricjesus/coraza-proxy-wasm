@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -168,8 +169,16 @@ func (ctx *corazaPlugin) OnPluginStart(pluginConfigurationSize int) types.OnPlug
 	}
 
 	ctx.perAuthorityWAFs = perAuthorityWAFs
-	for k, v := range config.metricLabels {
-		ctx.metricLabelsKV = append(ctx.metricLabelsKV, k, v)
+	// Sort the keys so the resulting metric-label ordering (and the
+	// dynamically-generated metric names that include them) is stable
+	// across plugin reloads. Go map iteration order is randomized.
+	metricKeys := make([]string, 0, len(config.metricLabels))
+	for k := range config.metricLabels {
+		metricKeys = append(metricKeys, k)
+	}
+	sort.Strings(metricKeys)
+	for _, k := range metricKeys {
+		ctx.metricLabelsKV = append(ctx.metricLabelsKV, k, config.metricLabels[k])
 	}
 	ctx.metrics = NewWAFMetrics()
 

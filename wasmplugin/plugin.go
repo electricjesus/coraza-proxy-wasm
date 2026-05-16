@@ -719,6 +719,33 @@ func (ctx *httpContext) OnHttpStreamDone() {
 const noGRPCStream int32 = -1
 const defaultInterruptionStatusCode int = 403
 
+// DenyHeaderHook is invoked from handleInterruption when the WAF
+// interrupts a request. It returns optional response headers that ride
+// on the synthetic deny response (passed to SendHttpResponse).
+//
+// Motivation: downstream operators (e.g. WAF-on-API-gateway integrators)
+// want to surface the WAF verdict, status code, and CRS anomaly score
+// as response headers so access loggers can correlate denials without
+// introspecting the wasm. Response headers are used in preference to
+// Envoy dynamic metadata or filter state because proxy-wasm host writes
+// to those stores have version-specific encoding quirks across Envoy
+// versions; response headers are the proxy-wasm-stable surface and
+// match how upstream WAFs (ModSecurity, AWS WAF) expose verdicts.
+//
+// The hook receives the live coraza.Transaction (so callers can read
+// CRS variables such as TX:BLOCKING_INBOUND_ANOMALY_SCORE) and the
+// interruption status code that will be sent.
+type DenyHeaderHook func(tx ctypes.Transaction, statusCode int) [][2]string
+
+var denyHeaderHook DenyHeaderHook
+
+// SetDenyHeaderHook registers a hook called from handleInterruption to
+// enrich the WAF deny response with extra headers. Call before
+// SetVMContext. Passing nil disables the hook (default).
+func SetDenyHeaderHook(h DenyHeaderHook) {
+	denyHeaderHook = h
+}
+
 func (ctx *httpContext) handleInterruption(phase interruptionPhase, interruption *ctypes.Interruption) types.Action {
 	if ctx.interruptedAt.isInterrupted() {
 		// handleInterruption should never be called more than once
@@ -741,7 +768,11 @@ func (ctx *httpContext) handleInterruption(phase interruptionPhase, interruption
 	if statusCode == 0 {
 		statusCode = defaultInterruptionStatusCode
 	}
-	if err := proxywasm.SendHttpResponse(uint32(statusCode), nil, nil, noGRPCStream); err != nil {
+	var extraHeaders [][2]string
+	if denyHeaderHook != nil {
+		extraHeaders = denyHeaderHook(ctx.tx, statusCode)
+	}
+	if err := proxywasm.SendHttpResponse(uint32(statusCode), extraHeaders, nil, noGRPCStream); err != nil {
 		panic(err)
 	}
 

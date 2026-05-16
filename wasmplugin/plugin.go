@@ -186,10 +186,18 @@ func (ctx *corazaPlugin) OnPluginStart(pluginConfigurationSize int) types.OnPlug
 }
 
 func (ctx *corazaPlugin) NewHttpContext(contextID uint32) types.HttpContext {
+	// Copy the plugin-level metricLabelsKV into a per-request slice so the
+	// per-request `append` in OnHttpRequestHeaders (which adds the
+	// authority label) cannot mutate the shared backing array when its
+	// capacity exceeds its length. Without the copy, two concurrent
+	// requests racing on the per-authority append can corrupt each
+	// other's label slice.
+	perReqLabels := make([]string, len(ctx.metricLabelsKV))
+	copy(perReqLabels, ctx.metricLabelsKV)
 	return &httpContext{
 		contextID:        contextID,
 		metrics:          ctx.metrics,
-		metricLabelsKV:   ctx.metricLabelsKV,
+		metricLabelsKV:   perReqLabels,
 		perAuthorityWAFs: ctx.perAuthorityWAFs,
 	}
 }

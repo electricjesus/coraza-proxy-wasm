@@ -199,6 +199,15 @@ func (ctx *corazaPlugin) NewHttpContext(contextID uint32) types.HttpContext {
 		metrics:          ctx.metrics,
 		metricLabelsKV:   perReqLabels,
 		perAuthorityWAFs: ctx.perAuthorityWAFs,
+		// Pre-init logger to a no-op so trailer/body callbacks
+		// (OnHttpRequestTrailers, OnHttpResponseTrailers,
+		// OnHttpResponseBody) cannot panic on nil interface if
+		// OnHttpRequestHeaders returned early before the WAF
+		// transaction was created (e.g., :authority + request.host
+		// property lookup both failed, or WAF resolution failed for
+		// the authority). OnHttpRequestHeaders overwrites this with
+		// the real per-tx logger once the transaction exists.
+		logger: debuglog.Noop(),
 	}
 }
 

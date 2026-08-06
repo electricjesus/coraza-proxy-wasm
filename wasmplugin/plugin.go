@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -168,8 +169,16 @@ func (ctx *corazaPlugin) OnPluginStart(pluginConfigurationSize int) types.OnPlug
 	}
 
 	ctx.perAuthorityWAFs = perAuthorityWAFs
-	for k, v := range config.metricLabels {
-		ctx.metricLabelsKV = append(ctx.metricLabelsKV, k, v)
+	// Sort the keys so the resulting metric-label ordering (and the
+	// dynamically-generated metric names that include them) is stable
+	// across plugin reloads. Go map iteration order is randomized.
+	metricKeys := make([]string, 0, len(config.metricLabels))
+	for k := range config.metricLabels {
+		metricKeys = append(metricKeys, k)
+	}
+	sort.Strings(metricKeys)
+	for _, k := range metricKeys {
+		ctx.metricLabelsKV = append(ctx.metricLabelsKV, k, config.metricLabels[k])
 	}
 	ctx.metrics = NewWAFMetrics()
 
@@ -177,11 +186,28 @@ func (ctx *corazaPlugin) OnPluginStart(pluginConfigurationSize int) types.OnPlug
 }
 
 func (ctx *corazaPlugin) NewHttpContext(contextID uint32) types.HttpContext {
+	// Copy the plugin-level metricLabelsKV into a per-request slice so the
+	// per-request `append` in OnHttpRequestHeaders (which adds the
+	// authority label) cannot mutate the shared backing array when its
+	// capacity exceeds its length. Without the copy, two concurrent
+	// requests racing on the per-authority append can corrupt each
+	// other's label slice.
+	perReqLabels := make([]string, len(ctx.metricLabelsKV))
+	copy(perReqLabels, ctx.metricLabelsKV)
 	return &httpContext{
 		contextID:        contextID,
 		metrics:          ctx.metrics,
-		metricLabelsKV:   ctx.metricLabelsKV,
+		metricLabelsKV:   perReqLabels,
 		perAuthorityWAFs: ctx.perAuthorityWAFs,
+		// Pre-init logger to a no-op so trailer/body callbacks
+		// (OnHttpRequestTrailers, OnHttpResponseTrailers,
+		// OnHttpResponseBody) cannot panic on nil interface if
+		// OnHttpRequestHeaders returned early before the WAF
+		// transaction was created (e.g., :authority + request.host
+		// property lookup both failed, or WAF resolution failed for
+		// the authority). OnHttpRequestHeaders overwrites this with
+		// the real per-tx logger once the transaction exists.
+		logger: debuglog.Noop(),
 	}
 }
 
@@ -698,6 +724,33 @@ func (ctx *httpContext) OnHttpStreamDone() {
 const noGRPCStream int32 = -1
 const defaultInterruptionStatusCode int = 403
 
+// DenyHeaderHook is invoked from handleInterruption when the WAF
+// interrupts a request. It returns optional response headers that ride
+// on the synthetic deny response (passed to SendHttpResponse).
+//
+// Motivation: downstream operators (e.g. WAF-on-API-gateway integrators)
+// want to surface the WAF verdict, status code, and CRS anomaly score
+// as response headers so access loggers can correlate denials without
+// introspecting the wasm. Response headers are used in preference to
+// Envoy dynamic metadata or filter state because proxy-wasm host writes
+// to those stores have version-specific encoding quirks across Envoy
+// versions; response headers are the proxy-wasm-stable surface and
+// match how upstream WAFs (ModSecurity, AWS WAF) expose verdicts.
+//
+// The hook receives the live coraza.Transaction (so callers can read
+// CRS variables such as TX:BLOCKING_INBOUND_ANOMALY_SCORE) and the
+// interruption status code that will be sent.
+type DenyHeaderHook func(tx ctypes.Transaction, statusCode int) [][2]string
+
+var denyHeaderHook DenyHeaderHook
+
+// SetDenyHeaderHook registers a hook called from handleInterruption to
+// enrich the WAF deny response with extra headers. Call before
+// SetVMContext. Passing nil disables the hook (default).
+func SetDenyHeaderHook(h DenyHeaderHook) {
+	denyHeaderHook = h
+}
+
 func (ctx *httpContext) handleInterruption(phase interruptionPhase, interruption *ctypes.Interruption) types.Action {
 	if ctx.interruptedAt.isInterrupted() {
 		// handleInterruption should never be called more than once
@@ -720,7 +773,11 @@ func (ctx *httpContext) handleInterruption(phase interruptionPhase, interruption
 	if statusCode == 0 {
 		statusCode = defaultInterruptionStatusCode
 	}
-	if err := proxywasm.SendHttpResponse(uint32(statusCode), nil, nil, noGRPCStream); err != nil {
+	var extraHeaders [][2]string
+	if denyHeaderHook != nil {
+		extraHeaders = denyHeaderHook(ctx.tx, statusCode)
+	}
+	if err := proxywasm.SendHttpResponse(uint32(statusCode), extraHeaders, nil, noGRPCStream); err != nil {
 		panic(err)
 	}
 
